@@ -1,11 +1,21 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { Readable } from 'node:stream';
-import { VIDEO_EXT_RE, formatBytes, normalizeTitle, parseVideoEntry, slugify } from './parser.js';
+import {
+  VIDEO_EXT_RE,
+  formatBytes,
+  normalizeTitle,
+  parseVideoEntry,
+  slugify,
+  stripAccents,
+} from './parser.js';
+import { probeDriveVideoDimensions } from './probe.js';
+import { organizeDriveEntries } from './organizer.js';
 
 export class GoogleDriveIndex {
-  constructor(config) {
+  constructor(config, metaCache = null) {
     this.config = config;
+    this.metaCache = metaCache;
     this.rootFolderName = config.gdrive.rootFolderName;
     this.indexFilePath = config.indexFilePath;
 
@@ -16,6 +26,8 @@ export class GoogleDriveIndex {
     this._accessToken = null;
     this._tokenExpiresAt = 0;
     this._refreshPromise = null;
+    this._hasWriteScope = null;
+    this._warnedReadOnly = false;
     this._scanning = false;
     this._scanTimer = null;
 
@@ -26,6 +38,18 @@ export class GoogleDriveIndex {
       lastScannedAt: null,
       lastScanDurationMs: null,
       lastError: null,
+      organizer: {
+        enabled: Boolean(config.autoOrganize),
+        hasWriteScope: null,
+        needsWriteScope: false,
+        lastRunAt: null,
+        checkedCount: 0,
+        organizedCount: 0,
+        renamedCount: 0,
+        movedCount: 0,
+        skippedReason: null,
+        recentActions: [],
+      },
     };
 
     this._loadBackup();
@@ -178,31 +202,94 @@ export class GoogleDriveIndex {
     return this._refreshPromise;
   }
 
-  async _apiJson(apiPath, params = {}) {
+  /**
+   * Checks whether the active OAuth2 token grants full Drive write access (`.../auth/drive`).
+   */
+  async checkWriteScope(force = false) {
+    if (!force && this._hasWriteScope !== null) return this._hasWriteScope;
+    try {
+      const token = await this.getAccessToken(false);
+      const res = await fetch(
+        `https://www.googleapis.com/oauth2/v3/tokeninfo?access_token=${encodeURIComponent(token)}`,
+        { signal: AbortSignal.timeout(8_000) }
+      );
+      if (!res.ok) return false;
+      const info = await res.json().catch(() => ({}));
+      const scopes = String(info.scope || '')
+        .split(/\s+/)
+        .filter(Boolean);
+      this._hasWriteScope = scopes.includes('https://www.googleapis.com/auth/drive');
+      return this._hasWriteScope;
+    } catch {
+      return false;
+    }
+  }
+
+  async _apiRequest(method, apiPath, params = {}, bodyObj = null) {
     const token = await this.getAccessToken(false);
     const url = new URL(`https://www.googleapis.com/drive/v3/${apiPath}`);
     for (const [k, v] of Object.entries(params)) {
       if (v !== undefined && v !== null) url.searchParams.set(k, String(v));
     }
 
-    let res = await fetch(url.href, {
-      headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' },
-      signal: AbortSignal.timeout(12_000),
-    });
+    const doFetch = (tok) => {
+      const headers = { Authorization: `Bearer ${tok}`, Accept: 'application/json' };
+      const init = { method, headers, signal: AbortSignal.timeout(12_000) };
+      if (bodyObj !== null) {
+        headers['Content-Type'] = 'application/json; charset=utf-8';
+        init.body = JSON.stringify(bodyObj);
+      }
+      return fetch(url.href, init);
+    };
 
+    let res = await doFetch(token);
     if (res.status === 401) {
       const freshToken = await this.getAccessToken(true);
-      res = await fetch(url.href, {
-        headers: { Authorization: `Bearer ${freshToken}`, Accept: 'application/json' },
-        signal: AbortSignal.timeout(12_000),
-      });
+      res = await doFetch(freshToken);
     }
 
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
-      throw new Error(data?.error?.message || `Google Drive API HTTP ${res.status}`);
+      const msg = data?.error?.message || `Google Drive API HTTP ${res.status}`;
+      const err = new Error(msg);
+      if (
+        res.status === 403 &&
+        /insufficient|permission|scope/i.test(msg)
+      ) {
+        err.code = 'INSUFFICIENT_PERMISSIONS';
+        this._hasWriteScope = false;
+      }
+      throw err;
     }
     return data;
+  }
+
+  async _apiJson(apiPath, params = {}) {
+    return this._apiRequest('GET', apiPath, params, null);
+  }
+
+  async _createFolder(parentId, name) {
+    return this._apiRequest(
+      'POST',
+      'files',
+      { fields: 'id,name,parents' },
+      {
+        name,
+        mimeType: 'application/vnd.google-apps.folder',
+        parents: [parentId],
+      }
+    );
+  }
+
+  async _moveAndRenameFile(fileId, newName, currentParentId, targetParentId) {
+    const params = { fields: 'id,name,parents' };
+    if (targetParentId && currentParentId && targetParentId !== currentParentId) {
+      params.addParents = targetParentId;
+      params.removeParents = currentParentId;
+    }
+    return this._apiRequest('PATCH', `files/${encodeURIComponent(fileId)}`, params, {
+      name: newName,
+    });
   }
 
   async _findRootFolder() {
@@ -227,6 +314,7 @@ export class GoogleDriveIndex {
 
   /**
    * Exclusively scans the configured root folder (e.g. "nuvio") and all its subfolders.
+   * Probes video dimensions when missing and runs automatic Spanish organization if enabled.
    */
   async scan() {
     if (!this.isConfigured()) {
@@ -241,6 +329,7 @@ export class GoogleDriveIndex {
 
     this._scanning = true;
     const start = Date.now();
+    const previousById = new Map(this.files.map((f) => [f.id, f]));
 
     try {
       const rootFolder = await this._findRootFolder();
@@ -257,24 +346,35 @@ export class GoogleDriveIndex {
 
       const queue = [{ id: rootFolder.id, pathParts: [], depth: 0 }];
       const visited = new Set([rootFolder.id]);
-      const indexed = [];
+      const folderChildrenMap = new Map();
+      const rawEntries = [];
 
       while (queue.length > 0) {
         const current = queue.shift();
         if (current.depth > 20) continue;
+
+        let childrenMap = folderChildrenMap.get(current.id);
+        if (!childrenMap) {
+          childrenMap = new Map();
+          folderChildrenMap.set(current.id, childrenMap);
+        }
 
         let pageToken = null;
         do {
           const data = await this._apiJson('files', {
             q: `'${current.id}' in parents and trashed = false`,
             fields:
-              'nextPageToken,files(id,name,mimeType,size,modifiedTime,videoMediaMetadata,thumbnailLink)',
+              'nextPageToken,files(id,name,mimeType,size,modifiedTime,videoMediaMetadata,thumbnailLink,parents)',
             pageSize: 200,
             pageToken,
           });
 
           for (const item of data.files || []) {
             if (item.mimeType === 'application/vnd.google-apps.folder') {
+              const normFolder = stripAccents(item.name).toLowerCase().trim();
+              if (!childrenMap.has(normFolder)) {
+                childrenMap.set(normFolder, { id: item.id, name: item.name });
+              }
               if (!visited.has(item.id)) {
                 visited.add(item.id);
                 queue.push({
@@ -291,12 +391,57 @@ export class GoogleDriveIndex {
               VIDEO_EXT_RE.test(item.name || '');
             if (!isVideo) continue;
 
-            indexed.push(parseVideoEntry(item, current.pathParts));
+            // Fill missing video dimensions from cached probe or tiny binary Range probe
+            const hasMetaDims =
+              Number(item.videoMediaMetadata?.width) > 0 &&
+              Number(item.videoMediaMetadata?.height) > 0;
+            if (!hasMetaDims) {
+              const prev = previousById.get(item.id);
+              if (
+                prev?.videoWidth &&
+                prev?.videoHeight &&
+                prev?.modifiedTime === (item.modifiedTime || null)
+              ) {
+                item.videoMediaMetadata = { width: prev.videoWidth, height: prev.videoHeight };
+              } else {
+                const probed = await probeDriveVideoDimensions(item, (force) =>
+                  this.getAccessToken(force)
+                );
+                if (probed) {
+                  item.videoMediaMetadata = probed;
+                }
+              }
+            }
+
+            const parentId = Array.isArray(item.parents) && item.parents[0] ? item.parents[0] : current.id;
+            rawEntries.push({
+              item,
+              parentId,
+              pathParts: current.pathParts,
+              parsed: parseVideoEntry(item, current.pathParts),
+              organizedSig: null,
+            });
           }
 
           pageToken = data.nextPageToken || null;
         } while (pageToken);
       }
+
+      // Run automatic Spanish renamer & folder organizer
+      this.status.organizer = await organizeDriveEntries({
+        drive: this,
+        rootFolderId: rootFolder.id,
+        rawEntries,
+        folderChildrenMap,
+        previousById,
+        metaCache: this.metaCache,
+        config: this.config,
+      });
+
+      const indexed = rawEntries.map((e) => ({
+        ...e.parsed,
+        ...(e.organizedSig ? { organizedSig: e.organizedSig } : {}),
+      }));
 
       indexed.sort((a, b) => a.title.localeCompare(b.title));
       this._setIndex(indexed);
@@ -310,6 +455,7 @@ export class GoogleDriveIndex {
         ok: true,
         count: indexed.length,
         durationMs: this.status.lastScanDurationMs,
+        organizer: this.status.organizer,
       };
     } catch (err) {
       this.status.lastError = err.message;
@@ -343,6 +489,7 @@ export class GoogleDriveIndex {
   /**
    * Builds Stremio / Nuvio stream objects in either 'direct' (with Bearer proxyHeaders)
    * or 'proxy' (/stream/proxy/:fileId) mode.
+   * Always displays BOTH quality and file size tags prominently.
    */
   async buildStreams(matchedFiles, baseUrl) {
     if (!matchedFiles || matchedFiles.length === 0) return [];
@@ -350,19 +497,25 @@ export class GoogleDriveIndex {
     const token = mode === 'direct' ? await this.getAccessToken(false) : null;
 
     return matchedFiles.map((file) => {
-      const tags = [file.quality, file.sizeLabel, ...(file.languageHints || [])]
-        .filter(Boolean)
-        .join(' · ');
-      const shortName = tags ? `⭐ Nuvync\n${tags}` : '⭐ Nuvync';
-      const titleLine = tags
-        ? `⭐ [GDrive] ${file.name} · ${tags}`
-        : `⭐ [GDrive] ${file.name}`;
+      const quality = file.quality || 'HD';
+      const sizeLabel = file.sizeLabel || formatBytes(file.size) || '';
+      const langHints = Array.isArray(file.languageHints) ? file.languageHints : [];
+
+      const badgeParts = [quality, sizeLabel, ...langHints].filter(Boolean);
+      const shortName = `⭐ Nuvync\n${badgeParts.join(' · ')}`;
+
+      const detailParts = [
+        `🎬 ${quality}`,
+        sizeLabel ? `💾 ${sizeLabel}` : null,
+        ...langHints.map((l) => `🌐 ${l}`),
+      ].filter(Boolean);
       const folderLine = file.folderPath ? `\n📁 ${file.folderPath}` : '';
+      const title = `⭐ [GDrive] ${file.name}\n${detailParts.join(' · ')}${folderLine}`;
 
       if (mode === 'proxy' && baseUrl) {
         return {
           name: shortName,
-          title: `${titleLine}${folderLine}`,
+          title,
           url: `${baseUrl.replace(/\/+$/, '')}/stream/proxy/${encodeURIComponent(file.id)}`,
           behaviorHints: {
             notWebReady: false,
@@ -375,7 +528,7 @@ export class GoogleDriveIndex {
 
       return {
         name: shortName,
-        title: `${titleLine}${folderLine}`,
+        title,
         url: `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(file.id)}?alt=media`,
         behaviorHints: {
           notWebReady: true,
@@ -426,10 +579,10 @@ export class GoogleDriveIndex {
           ...(f.year ? { releaseInfo: String(f.year) } : {}),
           ...(f.thumbnailLink ? { poster: f.thumbnailLink } : {}),
           description: [
+            `🎬 ${f.quality || 'HD'}`,
+            f.sizeLabel ? `💾 ${f.sizeLabel}` : null,
+            f.languageHints?.length ? f.languageHints.join(', ') : null,
             f.folderPath ? `📁 ${f.folderPath}` : null,
-            f.quality || null,
-            f.sizeLabel || null,
-            f.languageHints.length ? f.languageHints.join(', ') : null,
           ]
             .filter(Boolean)
             .join(' · '),
@@ -465,6 +618,7 @@ export class GoogleDriveIndex {
     if (type === 'movie' && rawId.startsWith('nuvync:')) {
       const file = this.fileById.get(rawId.slice('nuvync:'.length));
       if (!file) return { meta: null };
+      const quality = file.quality || 'HD';
       return {
         meta: {
           id: rawId,
@@ -474,7 +628,7 @@ export class GoogleDriveIndex {
           ...(file.thumbnailLink
             ? { poster: file.thumbnailLink, background: file.thumbnailLink }
             : {}),
-          description: `Google Drive (${this.rootFolderName}${file.folderPath ? '/' + file.folderPath : ''})\n${file.name}${file.sizeLabel ? ` · ${file.sizeLabel}` : ''}${file.quality ? ` · ${file.quality}` : ''}`,
+          description: `Google Drive (${this.rootFolderName}${file.folderPath ? '/' + file.folderPath : ''})\n${file.name}\n🎬 ${quality}${file.sizeLabel ? ` · 💾 ${file.sizeLabel}` : ''}`,
         },
       };
     }
@@ -594,6 +748,9 @@ export class GoogleDriveIndex {
       rootFolderName: this.rootFolderName,
       streamMode: this.config.streamMode,
       scanIntervalMin: this.config.scanIntervalMin,
+      autoOrganize: this.config.autoOrganize,
+      organizeLanguage: this.config.organizeLanguage,
+      organizer: this.status.organizer,
       lastScannedAt: this.status.lastScannedAt,
       lastScanDurationMs: this.status.lastScanDurationMs,
       lastError: this.status.lastError,
@@ -606,7 +763,9 @@ export class GoogleDriveIndex {
         year: f.year,
         season: f.season,
         episode: f.episode,
-        quality: f.quality,
+        quality: f.quality || 'HD',
+        videoWidth: f.videoWidth || null,
+        videoHeight: f.videoHeight || null,
         sizeLabel: f.sizeLabel,
         folderPath: f.folderPath,
       })),

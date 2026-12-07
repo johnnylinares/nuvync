@@ -34,6 +34,9 @@ export function loadConfig() {
   loadEnvFile();
 
   const streamMode = (process.env.STREAM_MODE || 'direct').trim().toLowerCase();
+  const autoOrganizeRaw = (process.env.AUTO_ORGANIZE || 'true').trim().toLowerCase();
+  const autoOrganize = !['false', '0', 'no', 'off'].includes(autoOrganizeRaw);
+
   return {
     port: Number(process.env.PORT || 7001),
     host: (process.env.HOST || '0.0.0.0').trim(),
@@ -41,6 +44,9 @@ export function loadConfig() {
     streamMode: streamMode === 'proxy' ? 'proxy' : 'direct',
     scanIntervalMin: Math.max(2, Number(process.env.SCAN_INTERVAL_MIN || 15)),
     cacheMaxEntries: Math.max(50, Number(process.env.CACHE_MAX_ENTRIES || 500)),
+    autoOrganize,
+    organizeLanguage: (process.env.ORGANIZE_LANGUAGE || 'es-MX').trim() || 'es-MX',
+    tmdbApiKey: (process.env.TMDB_API_KEY || '').trim(),
     dataDir: path.join(ROOT_DIR, 'data'),
     indexFilePath: path.join(ROOT_DIR, 'data', 'index.json'),
     rescanToken: (process.env.RESCAN_TOKEN || '').trim(),
