@@ -1,0 +1,19 @@
+# Environment & Secrets (NEVER commit real credentials)
+.env
+.env.*
+!.env.example
+
+# Dependencies
+node_modules/
+
+# Runtime data, local index backups, and logs
+data/
+logs/
+*.log
+*.tmp
+
+# OS & Editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
