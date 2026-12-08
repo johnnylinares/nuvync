@@ -388,9 +388,9 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-server.headersTimeout = 15_000;
+server.headersTimeout = 100_000;
 server.requestTimeout = 0; // Video Range proxy streams can remain open for hours
-server.keepAliveTimeout = 10_000;
+server.keepAliveTimeout = 95_000; // Stay above cloudflared's 90s idle pool timeout
 
 server.listen(config.port, config.host, () => {
   console.log(`[Nuvync] Listening on http://${config.host}:${config.port}`);

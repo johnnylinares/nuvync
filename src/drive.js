@@ -662,6 +662,9 @@ export class GoogleDriveIndex {
 
   /**
    * Streams a file from Google Drive with full HTTP Range (206 Partial Content) support.
+   * Caps large/open-ended Range requests to 16 MB chunks so:
+   *  - Google Drive OAuth2 tokens auto-refresh seamlessly across long movies (no 1-hour expiry drops)
+   *  - Cloudflare Tunnel never drops long-lived multi-GB HTTP/2 streams
    * Strictly restricted to fileIds indexed inside the configured root folder.
    */
   async proxyStream(req, res, fileId) {
@@ -686,13 +689,35 @@ export class GoogleDriveIndex {
       return;
     }
 
+    // Cap open-ended or huge Range requests to 16 MB chunks for reliable Cloudflare Tunnel + Drive playback
+    const PROXY_CHUNK_BYTES = 16 * 1024 * 1024;
+    let upstreamRange = req.headers.range || null;
+    if (req.method !== 'HEAD' && upstreamRange && file.size > 0) {
+      const m = /^bytes=(\d+)-(\d*)$/i.exec(String(upstreamRange).trim());
+      if (m) {
+        const start = Number(m[1]);
+        const maxEnd = file.size - 1;
+        if (start <= maxEnd) {
+          const requestedEnd = m[2] ? Math.min(Number(m[2]), maxEnd) : maxEnd;
+          const cappedEnd = Math.min(requestedEnd, start + PROXY_CHUNK_BYTES - 1, maxEnd);
+          upstreamRange = `bytes=${start}-${cappedEnd}`;
+        }
+      }
+    }
+
     const controller = new AbortController();
-    req.on('close', () => controller.abort());
+    let activeStream = null;
+    res.on('close', () => {
+      if (!res.writableEnded) {
+        controller.abort();
+        if (activeStream) activeStream.destroy();
+      }
+    });
 
     const upstreamUrl = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media`;
     const fetchRange = async (token) => {
       const headers = { Authorization: `Bearer ${token}` };
-      if (req.headers.range) headers.Range = req.headers.range;
+      if (upstreamRange) headers.Range = upstreamRange;
       return fetch(upstreamUrl, {
         method: req.method === 'HEAD' ? 'HEAD' : 'GET',
         headers,
@@ -706,6 +731,22 @@ export class GoogleDriveIndex {
       if (upstream.status === 401) {
         token = await this.getAccessToken(true);
         upstream = await fetchRange(token);
+      } else if (upstream.status >= 500 && upstream.status < 600) {
+        // Brief single retry on transient Google Drive 5xx
+        await new Promise((r) => setTimeout(r, 350));
+        upstream = await fetchRange(token);
+      }
+
+      if (upstream.status >= 400) {
+        const errBody = await upstream.text().catch(() => '');
+        console.error(
+          `[Nuvync Proxy] Upstream HTTP ${upstream.status} for "${file.name}" (${fileId}): ${errBody.slice(0, 200)}`
+        );
+        if (!res.headersSent) {
+          res.writeHead(upstream.status, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ error: `Google Drive HTTP ${upstream.status}` }));
+        }
+        return;
       }
 
       const headers = {
@@ -725,11 +766,14 @@ export class GoogleDriveIndex {
         return;
       }
 
-      const stream = Readable.fromWeb(upstream.body);
-      stream.on('error', () => {
+      activeStream = Readable.fromWeb(upstream.body);
+      activeStream.on('error', (err) => {
+        if (err?.name !== 'AbortError' && !res.writableEnded) {
+          console.error(`[Nuvync Proxy] Stream error for "${file.name}":`, err.message);
+        }
         if (!res.writableEnded) res.end();
       });
-      stream.pipe(res);
+      activeStream.pipe(res);
     } catch (err) {
       if (err?.name === 'AbortError') return;
       console.error('[Nuvync Proxy] Error:', err.message);
