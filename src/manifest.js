@@ -5,7 +5,7 @@ export function buildManifest(drive) {
   const counts = drive.getCounts();
   return {
     id: 'org.nuvync.gdrive',
-    version: '1.0.0',
+    version: '1.1.0',
     name: 'Nuvync',
     description:
       counts.total > 0

@@ -17,6 +17,11 @@ export function titleSimilarity(normA, normB) {
   if (!normA || !normB) return 0;
   if (normA === normB) return 100;
 
+  // Handle compound word spacing variations (e.g. "avengers end game" vs "avengers endgame", "spider man" vs "spiderman")
+  const compactA = normA.replace(/\s+/g, '');
+  const compactB = normB.replace(/\s+/g, '');
+  if (compactA.length >= 4 && compactA === compactB) return 98;
+
   if (normA.length >= 4 && normB.length >= 4) {
     if (normA.includes(normB) || normB.includes(normA)) {
       const ratio = Math.min(normA.length, normB.length) / Math.max(normA.length, normB.length);

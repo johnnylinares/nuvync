@@ -12,7 +12,7 @@ import { buildManifest } from './manifest.js';
 
 const config = loadConfig();
 const metaCache = new LruCache(config.cacheMaxEntries);
-const drive = new GoogleDriveIndex(config);
+const drive = new GoogleDriveIndex(config, metaCache);
 
 function setCors(res) {
   res.setHeader('Access-Control-Allow-Origin', '*');
@@ -100,14 +100,22 @@ function renderStatusPage(req) {
         ? 'Connected'
         : 'Error';
 
+  const org = summary.organizer || {};
+  const orgPill = !summary.autoOrganize
+    ? 'Auto-organize: OFF'
+    : org.needsWriteScope
+      ? 'Auto-organize: Read-Only Token'
+      : `Auto-organize: ON (${summary.organizeLanguage})`;
+
   const rows = summary.files
     .map((f) => {
       const tag =
         f.mediaType === 'series'
           ? `S${String(f.season || 1).padStart(2, '0')}E${String(f.episode || 1).padStart(2, '0')}`
-          : f.year || 'Movie';
-      const meta = [f.quality, f.sizeLabel].filter(Boolean).join(' · ');
-      return `<li><strong>${escapeHtml(f.title)}</strong> <span class="chip">${escapeHtml(tag)}</span> ${meta ? `<span class="muted">(${escapeHtml(meta)})</span>` : ''}<div class="sub">${escapeHtml(f.folderPath ? `${f.folderPath} / ${f.name}` : f.name)}</div></li>`;
+          : f.year || 'Película';
+      const qualityChip = `<span class="chip qual">${escapeHtml(f.quality || 'HD')}</span>`;
+      const sizeChip = f.sizeLabel ? `<span class="chip size">${escapeHtml(f.sizeLabel)}</span>` : '';
+      return `<li><strong>${escapeHtml(f.title)}</strong> <span class="chip">${escapeHtml(tag)}</span> ${qualityChip} ${sizeChip}<div class="sub">${escapeHtml(f.folderPath ? `${f.folderPath} / ${f.name}` : f.name)}</div></li>`;
     })
     .join('');
 
@@ -134,9 +142,12 @@ function renderStatusPage(req) {
   .pill { background:#0d1629; border:1px solid #1e3154; border-radius:999px; padding:4px 10px; font-size:.8rem; color:#a9c1ea; }
   ul { list-style:none; padding:0; margin:12px 0 0; display:flex; flex-direction:column; gap:8px; max-height:380px; overflow:auto; }
   li { background:#0d1629; border:1px solid #1e3154; border-radius:9px; padding:9px 11px; }
-  .chip { font-size:.73rem; background:rgba(56,189,248,.16); color:#38bdf8; padding:1px 7px; border-radius:6px; }
-  .sub { font-size:.77rem; color:#8ea4cc; margin-top:2px; word-break:break-word; }
+  .chip { font-size:.73rem; background:rgba(56,189,248,.16); color:#38bdf8; padding:1px 7px; border-radius:6px; margin-left:3px; }
+  .chip.qual { background:rgba(34,197,94,.16); color:#4ade80; }
+  .chip.size { background:rgba(168,85,247,.16); color:#c084fc; }
+  .sub { font-size:.77rem; color:#8ea4cc; margin-top:3px; word-break:break-word; }
   .err { color:#fca5a5; margin-top:10px; font-size:.85rem; }
+  .warn { background:rgba(245,158,11,.12); border:1px solid rgba(245,158,11,.4); color:#fcd34d; border-radius:9px; padding:10px 12px; margin-top:12px; font-size:.84rem; line-height:1.4; }
 </style>
 </head>
 <body>
@@ -147,7 +158,7 @@ function renderStatusPage(req) {
     <div class="row">
       <code id="murl">${escapeHtml(manifestUrl)}</code>
       <button onclick="navigator.clipboard.writeText(document.getElementById('murl').textContent)">Copy Manifest URL</button>
-      <button class="sec" id="rescan-btn" onclick="rescan()">Rescan Drive Now</button>
+      <button class="sec" id="rescan-btn" onclick="rescan()">Rescan &amp; Organize Now</button>
     </div>
     <div class="stats">
       <span class="pill">${summary.counts.total} videos</span>
@@ -155,7 +166,9 @@ function renderStatusPage(req) {
       <span class="pill">${summary.counts.episodes} episodes (${summary.counts.series} series)</span>
       <span class="pill">${escapeHtml(summary.counts.totalSizeLabel)}</span>
       <span class="pill">Auto-scan: every ${summary.scanIntervalMin} min</span>
+      <span class="pill">${escapeHtml(orgPill)}</span>
     </div>
+    ${org.needsWriteScope ? `<div class="warn">⚠️ ${escapeHtml(org.skippedReason)}</div>` : ''}
     ${summary.lastError ? `<div class="err">${escapeHtml(summary.lastError)}</div>` : ''}
   </section>
 
@@ -175,7 +188,7 @@ async function rescan() {
     else location.reload();
   } finally {
     btn.disabled = false;
-    btn.textContent = 'Rescan Drive Now';
+    btn.textContent = 'Rescan & Organize Now';
   }
 }
 </script>
@@ -184,6 +197,7 @@ async function rescan() {
 }
 
 async function resolveStreamsForRequest(req, type, rawId) {
+  await drive.ensureReady();
   const baseUrl = inferBaseUrl(req);
 
   // Direct catalog movie lookup: nuvync:<fileId>
@@ -211,7 +225,10 @@ async function resolveStreamsForRequest(req, type, rawId) {
   const season = parts[1] ? Number(parts[1]) : null;
   const episode = parts[2] ? Number(parts[2]) : null;
 
-  const meta = await resolveMetadataByImdb(type, imdbId, metaCache);
+  const meta = await resolveMetadataByImdb(type, imdbId, metaCache, {
+    language: config.organizeLanguage,
+    tmdbApiKey: config.tmdbApiKey,
+  });
   if (!meta) return [];
 
   const matched = matchIndexedVideos(drive.files, {
@@ -237,10 +254,12 @@ const server = http.createServer(async (req, res) => {
         ok: true,
         service: 'Nuvync',
         id: 'org.nuvync.gdrive',
-        version: '1.0.0',
+        version: '1.1.0',
         connected: drive.status.connected,
         indexed: drive.files.length,
         streamMode: config.streamMode,
+        autoOrganize: config.autoOrganize,
+        hasWriteScope: drive.status.organizer?.hasWriteScope ?? null,
       });
     }
 
@@ -283,6 +302,7 @@ const server = http.createServer(async (req, res) => {
       // /catalog/:type/:id.json or /catalog/:type/:id/:extra.json
       let m = /^\/catalog\/([^/]+)\/([^/]+)(?:\/(.+))?\.json$/.exec(pathname);
       if (m) {
+        await drive.ensureReady();
         const type = safeDecode(m[1]);
         const catalogId = safeDecode(m[2]);
         const extra = m[3] || null;
@@ -303,6 +323,7 @@ const server = http.createServer(async (req, res) => {
       // /meta/:type/:id.json
       m = /^\/meta\/([^/]+)\/([^/]+)\.json$/.exec(pathname);
       if (m) {
+        await drive.ensureReady();
         const type = safeDecode(m[1]);
         const id = safeDecode(m[2]);
         const body = JSON.stringify(drive.getMeta(type, id));
@@ -332,7 +353,7 @@ const server = http.createServer(async (req, res) => {
       }
     }
 
-    // 4. Manual rescan endpoint (POST /rescan or POST /api/rescan)
+    // 4. Manual rescan + organize endpoint (POST /rescan or POST /api/rescan)
     if ((pathname === '/rescan' || pathname === '/api/rescan') && req.method === 'POST') {
       if (!isRescanAuthorized(req, parsedUrl)) {
         return sendJson(res, 401, { error: 'Unauthorized' });
@@ -370,14 +391,16 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-server.headersTimeout = 15_000;
+server.headersTimeout = 100_000;
 server.requestTimeout = 0; // Video Range proxy streams can remain open for hours
-server.keepAliveTimeout = 10_000;
+server.keepAliveTimeout = 95_000; // Stay above cloudflared's 90s idle pool timeout
 
 server.listen(config.port, config.host, () => {
   console.log(`[Nuvync] Listening on http://${config.host}:${config.port}`);
   console.log(`[Nuvync] Manifest: http://127.0.0.1:${config.port}/manifest.json`);
-  console.log(`[Nuvync] Root folder: "${config.gdrive.rootFolderName}" | Stream mode: ${config.streamMode}`);
+  console.log(
+    `[Nuvync] Root folder: "${config.gdrive.rootFolderName}" | Stream mode: ${config.streamMode} | Auto-organize: ${config.autoOrganize ? `ON (${config.organizeLanguage})` : 'OFF'}`
+  );
 
   if (drive.isConfigured()) {
     drive.startScheduler();
@@ -385,7 +408,10 @@ server.listen(config.port, config.host, () => {
       .scan()
       .then((res) => {
         if (res.ok) {
-          console.log(`[Nuvync] Initial scan complete: ${res.count} video(s) in ${res.durationMs}ms`);
+          const orgMsg = res.organizer?.organizedCount
+            ? ` (${res.organizer.organizedCount} organized)`
+            : '';
+          console.log(`[Nuvync] Initial scan complete: ${res.count} video(s) in ${res.durationMs}ms${orgMsg}`);
         } else {
           console.warn(`[Nuvync] Initial scan warning: ${res.error}`);
         }

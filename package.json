@@ -1,6 +1,6 @@
 {
   "name": "nuvync",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Personal Google Drive streaming addon for Nuvio & Stremio with OAuth2 auto-refresh, smart ES/EN title matching, direct streaming, and HTTP Range proxy.",
   "type": "module",
   "main": "src/server.js",

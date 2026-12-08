@@ -1,0 +1,27 @@
+services:
+  - type: web
+    name: nuvync
+    runtime: node
+    plan: free
+    buildCommand: ""
+    startCommand: npm start
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_VERSION
+        value: "22"
+      - key: STREAM_MODE
+        value: proxy
+      - key: GDRIVE_ROOT_FOLDER_NAME
+        value: nuvio
+      - key: AUTO_ORGANIZE
+        value: "true"
+      - key: ORGANIZE_LANGUAGE
+        value: es-MX
+      - key: SCAN_INTERVAL_MIN
+        value: "15"
+      - key: GDRIVE_CLIENT_ID
+        sync: false
+      - key: GDRIVE_CLIENT_SECRET
+        sync: false
+      - key: GDRIVE_REFRESH_TOKEN
+        sync: false

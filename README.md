@@ -17,7 +17,9 @@ Nuvync turns a single private folder in your Google Drive (e.g., `My Drive / nuv
 - **Zero External Dependencies:** Pure Node.js built-ins only (`node:http`, `node:stream`, native `fetch`), keeping idle RAM around ~35–45 MB.
 - **Private Drive Support via OAuth2:** Automatic `access_token` renewal using `GDRIVE_REFRESH_TOKEN` — keep your Drive files completely private (no public sharing links required).
 - **Scoped Recursive Indexing:** Scans **exclusively** your configured root folder (default: `nuvio`) and all nested subfolders for video files (`.mkv`, `.mp4`, `.avi`, `.mov`, `.webm`, `.m4v`), ignoring the rest of your Google Drive.
-- **Smart Bilingual Title Matching (EN + ES):** Parses both filenames and parent folders, normalizes quality/codec noise, and resolves English & Spanish titles via Cinemeta + TMDB (cached in an in-memory LRU cache) to match IMDb queries cleanly.
+- **Always-On Quality + Size Tags:** Accurately detects resolution from video pixel dimensions (including cinemascope ratios like `1920x804` = `1080p` and `1280x534` = `720p`), probes MP4/MKV binary headers via tiny Range reads when Drive hasn't finished processing newly uploaded videos, and guarantees both quality and size badges on every stream.
+- **Automatic Spanish Renaming & Folder Organization:** Drop raw files anywhere in your Drive folder (even `"loki cap2 temp1.mp4"` or `"Avengers End Game.mp4"`) and Nuvync automatically renames them to official Spanish titles and moves them into `Películas/` or `Series/<Serie>/Temporada <N>/` (requires `https://www.googleapis.com/auth/drive` OAuth scope).
+- **Smart Bilingual Title Matching (EN + ES):** Parses both filenames and parent folders (supporting Spanish & English episode patterns like `S01E02`, `1x02`, `cap2 temp1`, `temporada 1 capitulo 2`), normalizes quality/codec noise, and resolves English & Spanish titles via Cinemeta + TMDB metadata (cached in an in-memory LRU cache) to match IMDb queries cleanly.
 - **Built-in Catalogs:** Browse your Drive library directly inside Nuvio via **Nuvync Movies** and **Nuvync Series** (with search support).
 - **Two TV-Friendly Playback Modes:**
   - **`direct` (default):** Returns direct Google Drive API media URLs with fresh `Authorization: Bearer` headers inside `behaviorHints.proxyHeaders` — uses **zero upload bandwidth** on your host device.
@@ -48,7 +50,9 @@ nuvync/
 ├── src/
 │   ├── server.js     # HTTP server, Stremio/Nuvio routes, status UI & rescan API
 │   ├── drive.js      # OAuth2 auto-refresh, recursive folder scanner & Range 206 proxy
-│   ├── parser.js     # Filename + parent-folder parser (title, year, SxxExx, quality)
+│   ├── organizer.js  # Automatic Spanish renamer & Películas/Series folder organizer
+│   ├── probe.js      # Zero-dependency MP4/MKV Range binary resolution prober
+│   ├── parser.js     # Filename + parent-folder parser (title, year, ES/EN episodes, quality)
 │   ├── matcher.js    # Flexible EN/ES fuzzy title, year & episode matcher
 │   ├── cinemeta.js   # Cinemeta + localized title lookup with LRU caching
 │   ├── manifest.js   # Stremio/Nuvio manifest builder (org.nuvync.gdrive)
@@ -87,10 +91,11 @@ To let Nuvync read private videos from your Drive folder without making them pub
 5. **Generate a `REFRESH_TOKEN` via OAuth 2.0 Playground:**
    - Open [Google OAuth 2.0 Playground](https://developers.google.com/oauthplayground/).
    - Click the gear icon (⚙️) in the top-right corner, check **Use your own OAuth credentials**, and paste your Client ID and Client Secret.
-   - In **Step 1**, enter the read-only scope:
+   - In **Step 1**, enter the scope:
      ```text
-     https://www.googleapis.com/auth/drive.readonly
+     https://www.googleapis.com/auth/drive
      ```
+     *(Use `https://www.googleapis.com/auth/drive` to enable automatic Spanish renaming & folder organization, or `https://www.googleapis.com/auth/drive.readonly` if you only want read-only indexing.)*
      Click **Authorize APIs** and sign in with your Google account.
    - In **Step 2**, click **Exchange authorization code for tokens**.
    - Copy the **Refresh token** (`GDRIVE_REFRESH_TOKEN`).
@@ -154,9 +159,12 @@ Your addon manifest will be available at:
 | `PUBLIC_URL` | *(empty)* | Optional public HTTPS base URL (used in `proxy` mode) |
 | `GDRIVE_CLIENT_ID` | *(required)* | Google Cloud OAuth2 Client ID |
 | `GDRIVE_CLIENT_SECRET` | *(required)* | Google Cloud OAuth2 Client Secret |
-| `GDRIVE_REFRESH_TOKEN` | *(required)* | Google OAuth2 Refresh Token (`drive.readonly` scope) |
+| `GDRIVE_REFRESH_TOKEN` | *(required)* | Google OAuth2 Refresh Token (`drive` scope for auto-organize, or `drive.readonly`) |
 | `GDRIVE_ROOT_FOLDER_NAME` | `nuvio` | Root folder name in My Drive scanned exclusively |
 | `STREAM_MODE` | `direct` | `direct` (Google Drive URL + Bearer header) or `proxy` (`/stream/proxy/:fileId`) |
+| `AUTO_ORGANIZE` | `true` | Automatically rename in Spanish and organize into `Películas/` and `Series/<Serie>/Temporada <N>/` |
+| `ORGANIZE_LANGUAGE` | `es-MX` | Preferred Spanish localization for auto-renaming (`es-MX` or `es-ES`) |
+| `TMDB_API_KEY` | *(empty)* | Optional TMDB v3 API key (works without a key via public metadata) |
 | `SCAN_INTERVAL_MIN` | `15` | Background rescan interval in minutes |
 | `CACHE_MAX_ENTRIES` | `500` | Max LRU cache entries for Cinemeta/TMDB lookups |
 | `RESCAN_TOKEN` | *(empty)* | Optional secret token required for `POST /rescan` |
