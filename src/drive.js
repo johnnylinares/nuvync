@@ -29,6 +29,7 @@ export class GoogleDriveIndex {
     this._hasWriteScope = null;
     this._warnedReadOnly = false;
     this._scanning = false;
+    this._scanPromise = null;
     this._scanTimer = null;
 
     this.status = {
@@ -313,6 +314,18 @@ export class GoogleDriveIndex {
   }
 
   /**
+   * Waits for an in-flight initial scan when the index is still empty (e.g. cold start on Render).
+   */
+  async ensureReady(timeoutMs = 15_000) {
+    if (this.files.length > 0 || !this.isConfigured()) return;
+    const p = this._scanPromise || this.scan();
+    await Promise.race([
+      p.catch(() => null),
+      new Promise((resolve) => setTimeout(resolve, timeoutMs)),
+    ]);
+  }
+
+  /**
    * Exclusively scans the configured root folder (e.g. "nuvio") and all its subfolders.
    * Probes video dimensions when missing and runs automatic Spanish organization if enabled.
    */
@@ -323,11 +336,12 @@ export class GoogleDriveIndex {
       this.status.lastError = 'Missing Google Drive credentials in .env';
       return { ok: false, error: this.status.lastError };
     }
-    if (this._scanning) {
-      return { ok: true, skipped: true, count: this.files.length };
+    if (this._scanPromise) {
+      return this._scanPromise;
     }
 
     this._scanning = true;
+    const runScan = async () => {
     const start = Date.now();
     const previousById = new Map(this.files.map((f) => [f.id, f]));
 
@@ -462,7 +476,12 @@ export class GoogleDriveIndex {
       return { ok: false, error: err.message };
     } finally {
       this._scanning = false;
+      this._scanPromise = null;
     }
+    };
+
+    this._scanPromise = runScan();
+    return this._scanPromise;
   }
 
   getFileById(fileId) {
@@ -682,6 +701,7 @@ export class GoogleDriveIndex {
       return;
     }
 
+    await this.ensureReady();
     const file = this.fileById.get(fileId);
     if (!file) {
       res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });

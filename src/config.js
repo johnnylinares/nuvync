@@ -40,7 +40,7 @@ export function loadConfig() {
   return {
     port: Number(process.env.PORT || 7001),
     host: (process.env.HOST || '0.0.0.0').trim(),
-    publicUrl: (process.env.PUBLIC_URL || '').trim().replace(/\/+$/, ''),
+    publicUrl: (process.env.PUBLIC_URL || process.env.RENDER_EXTERNAL_URL || '').trim().replace(/\/+$/, ''),
     streamMode: streamMode === 'proxy' ? 'proxy' : 'direct',
     scanIntervalMin: Math.max(2, Number(process.env.SCAN_INTERVAL_MIN || 15)),
     cacheMaxEntries: Math.max(50, Number(process.env.CACHE_MAX_ENTRIES || 500)),

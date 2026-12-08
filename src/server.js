@@ -197,6 +197,7 @@ async function rescan() {
 }
 
 async function resolveStreamsForRequest(req, type, rawId) {
+  await drive.ensureReady();
   const baseUrl = inferBaseUrl(req);
 
   // Direct catalog movie lookup: nuvync:<fileId>
@@ -301,6 +302,7 @@ const server = http.createServer(async (req, res) => {
       // /catalog/:type/:id.json or /catalog/:type/:id/:extra.json
       let m = /^\/catalog\/([^/]+)\/([^/]+)(?:\/(.+))?\.json$/.exec(pathname);
       if (m) {
+        await drive.ensureReady();
         const type = safeDecode(m[1]);
         const catalogId = safeDecode(m[2]);
         const extra = m[3] || null;
@@ -321,6 +323,7 @@ const server = http.createServer(async (req, res) => {
       // /meta/:type/:id.json
       m = /^\/meta\/([^/]+)\/([^/]+)\.json$/.exec(pathname);
       if (m) {
+        await drive.ensureReady();
         const type = safeDecode(m[1]);
         const id = safeDecode(m[2]);
         const body = JSON.stringify(drive.getMeta(type, id));
